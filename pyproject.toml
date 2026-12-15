@@ -4,10 +4,10 @@ build-backend = "hatchling.build"
 
 [project]
 name = "hf-jobsx"
-version = "0.1.0"
-description = "Ergonomic HF Jobs CLI extension: header-driven run, selectors, dense live monitor (top)"
+version = "0.2.0"
+description = "Ergonomic HF Jobs CLI extension: network stacks, selectors and a live monitor"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = "Apache-2.0"
 authors = [{ name = "Daniel van Strien", email = "davanstrien@gmail.com" }]
 keywords = ["huggingface", "jobs", "cli", "tui", "monitoring", "extension"]
@@ -16,16 +16,11 @@ classifiers = [
     "Environment :: Console",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: Apache Software License",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Topic :: System :: Monitoring",
 ]
-# Minimal POC deps. Add `rich` only if the built-in picker needs it.
-dependencies = [
-    "huggingface-hub>=0.25.0",
-    "tomli>=2.0; python_version < '3.11'",  # tomllib is stdlib on 3.11+; `run` header parsing
-]
+dependencies = ["huggingface-hub>=1.0.0", "typer>=0.12"]
 
 [project.urls]
 Homepage = "https://github.com/davanstrien/hf-jobsx"
@@ -48,7 +43,7 @@ packages = ["src/hf_jobsx"]
 
 [tool.ruff]
 line-length = 100
-target-version = "py310"
+target-version = "py311"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP"]
