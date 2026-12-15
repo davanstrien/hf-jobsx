@@ -1,0 +1,78 @@
+# Paid when launched. Change the group for concurrent runs.
+group = "iconclass-demo"
+scheduling_timeout = "60s"
+ready_timeout = "15m"
+
+# Declared first, but auto_order starts the cheaper verifier first.
+[jobs.generator]
+role = "service"
+alias = "gen9b"
+flavor = "h200"
+image = "vllm/vllm-openai:latest"
+command = [
+  "vllm", "serve", "Qwen/Qwen3.5-9B", "--served-model-name", "generator",
+  "--host", "0.0.0.0", "--port", "8000", "--max-model-len", "8192",
+  "--max-num-seqs", "8", "--limit-mm-per-prompt", '{"image": 1}'
+]
+env = { VLLM_GDN_PREFILL_BACKEND = "triton" }
+ready_log = "Application startup complete"
+timeout = "25m"
+
+[jobs.verifier]
+role = "service"
+alias = "ver4b"
+flavors = ["l4x1", "a10g-large"]
+image = "vllm/vllm-openai:latest"
+command = [
+  "vllm", "serve", "Qwen/Qwen3.5-4B", "--served-model-name", "verifier",
+  "--host", "0.0.0.0", "--port", "8000", "--max-model-len", "8192",
+  "--max-num-seqs", "4", "--limit-mm-per-prompt", '{"image": 1}'
+]
+env = { VLLM_GDN_PREFILL_BACKEND = "triton" }
+ready_log = "Application startup complete"
+timeout = "40m"
+
+[jobs.feeder]
+depends_on = ["generator", "verifier"]
+flavor = "cpu-basic"
+timeout = "5m"
+image = "python:3.12-slim"
+command = ["python", "-u", "-c", '''
+import base64
+import json
+from urllib.request import Request, urlopen
+
+# Fetch one public-domain painting and send the same pixels to both models.
+url = "https://collectionapi.metmuseum.org/public/collection/v1/objects/436535"
+with urlopen(url, timeout=20) as response:
+    artwork = json.load(response)
+print(artwork["objectURL"], artwork["title"])
+with urlopen(artwork["primaryImageSmall"], timeout=20) as response:
+    image = base64.b64encode(response.read()).decode()
+
+def chat(host, model, prompt):
+    content = [
+        {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + image}},
+        {"type": "text", "text": prompt},
+    ]
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": content}],
+        "max_tokens": 512,
+        "temperature": 0,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+    request = Request(f"http://{host}:8000/v1/chat/completions",
+                      data=json.dumps(payload).encode(),
+                      headers={"Content-Type": "application/json"})
+    with urlopen(request, timeout=100) as response:
+        return json.load(response)["choices"][0]["message"]["content"]
+
+proposal = chat("gen9b", "generator",
+                "Suggest three Iconclass subjects with codes and short visual evidence.")
+print("Candidate subjects", proposal)
+review = chat("ver4b", "verifier",
+              "Check each subject against the image. Flag unsupported subjects and "
+              "uncertain codes. Proposals follow.\n" + proposal)
+print("Review", review)
+''']

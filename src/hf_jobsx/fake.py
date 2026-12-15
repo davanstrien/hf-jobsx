@@ -1,13 +1,4 @@
-"""Deterministic fake data generator. (SPEC §3 fake.py) — ESSENTIAL.
-
-HF_JOBSX_FAKE=1 swaps JobsClient for a fake: a fixed roster of jobs (mix RUNNING/
-SCHEDULING/ERROR/COMPLETED) + a metrics simulator with realistic shapes (one climbing,
-one flatlined GPU = the OOM hero, one ramping, one idle) + ticking fake log lines.
-
-Deterministic seed so the demo gif is reproducible. Lets you develop `top` and take
-screenshots WITHOUT burning GPU compute. The fake metrics generators sleep between
-yields (like real SSE) so the monitor animates live.
-"""
+"""Deterministic offline roster and streaming samples for CLI demos."""
 
 from __future__ import annotations
 
@@ -15,7 +6,7 @@ import math
 import random
 import time
 from collections.abc import Iterable
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from huggingface_hub import JobInfo
@@ -53,6 +44,7 @@ def _fake_job(defn: tuple, *, now: datetime) -> JobInfo:
         owner={"id": "u1", "name": "demo", "type": "user"},
         flavor=flavor,
         labels={"exp": label},
+        network={"group": "demo", "aliases": [label]} if stage == "RUNNING" else None,
         status={"stage": stage},
         durations={
             "schedulingSecs": 3,
@@ -110,52 +102,46 @@ def _fake_log(kind: str, step: int) -> str:
 class FakeJobsClient:
     """Drop-in replacement for JobsClient with simulated data + live streams."""
 
-    namespace = "demo"
-
     @property
     def token(self) -> str | None:
         return self._token
 
     def __init__(self, token: str | None = None, namespace: str | None = None) -> None:
         self._token = token
-        self._namespace = namespace or "demo"
-        self._now = datetime.now(timezone.utc)
+        self.namespace = namespace or "demo"
+        self._now = datetime.now(UTC)
         self._rng = random.Random(42)
 
     def list_jobs(self) -> list[JobInfo]:
         return [_fake_job(d, now=self._now) for d in _FAKE_JOB_DEFS]
 
-    def get_job(self, job_id: str) -> JobInfo:
-        for d in _FAKE_JOB_DEFS:
-            if d[0] == job_id:
-                return _fake_job(d, now=self._now)
-        raise KeyError(job_id)
-
-    def hardware_pricing(self) -> dict:
+    def list_jobs_hardware(self):
+        """Synthetic units for offline plans only. Never substitute these for Hub prices."""
         from huggingface_hub import JobHardwareInfo
 
-        def hw(name: str, cost_usd: float) -> JobHardwareInfo:
-            return JobHardwareInfo(
+        names = dict.fromkeys([d[2] for d in _FAKE_JOB_DEFS] + ["h200", "t4-small", "cpu-upgrade"])
+        for i, name in enumerate(names, 1):
+            gpu = not name.startswith("cpu")
+            size = 141 if name == "h200" else 16 if name == "t4-small" else 24
+            units = size if gpu else i / 10
+            yield JobHardwareInfo(
                 name=name,
                 prettyName=name,
-                cpu="4 vCPU",
+                cpu=f"{i * 4} vCPU",
                 ram="16 GB",
-                ephemeralStorage="20 GB",
-                accelerator=None,
-                unitCostMicroUSD=int(cost_usd * 1e6),
-                unitCostUSD=cost_usd,
+                accelerator=dict(
+                    type="gpu", model=name, quantity="1", manufacturer="demo", vram=f"{size} GB"
+                )
+                if gpu
+                else None,
+                unitCostMicroUSD=int(units * 1000),
+                unitCostUSD=units / 1000,
                 unitLabel="minute",
+                availability="low" if name == "l4x1" else "available",
             )
 
-        return {
-            h.name: h
-            for h in [
-                hw("cpu-basic", 0.000167),
-                hw("a10g-small", 0.00105),
-                hw("a10g-large", 0.0021),
-                hw("l4x1", 0.0008),
-            ]
-        }
+    def hardware_pricing(self) -> dict:
+        return {h.name: h for h in self.list_jobs_hardware()}
 
     def fetch_metrics(self, job_id: str) -> Iterable[dict[str, Any]]:
         kind = next((d[7] for d in _FAKE_JOB_DEFS if d[0] == job_id and d[7]), None)

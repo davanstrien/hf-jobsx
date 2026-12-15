@@ -1,23 +1,8 @@
-"""`top` dense live monitor. (SPEC §3 render.py) ⭐ the social artifact
-
-Tufte discipline: max data-ink, no borders/chrome. One rule line top and bottom.
-Direct labels. Word-sized history (sparklines).
-
-Refresh: alternate screen buffer + clear-and-home every frame, with each line
-hard-fit to terminal width (ANSI-aware) so wrapping is structurally impossible.
-This is the bulletproof pattern (htop/btop/watch): no cursor-up math to get wrong.
-Trade-off: no scrollback (acceptable for a live dashboard). Restored on exit.
-
-Status glyphs (REAL JobStage members, no phantom PENDING):
-    ● RUNNING(green) ○ SCHEDULING(yellow) ✕ ERROR(red) ■ CANCELED(dim)
-    ✓ COMPLETED(dim) 🗑 DELETED(dim)
-
-Sparkline coloring: green normal, yellow sustained >85%, RED when 0% while RUNNING
-(the "GPU flatlined" stall signal — the hero frame of the demo gif).
-"""
+"""Alternate-screen jobs monitor with inline logs, sparklines and drill-back."""
 
 from __future__ import annotations
 
+import os
 import re
 import select
 import shutil
@@ -30,13 +15,13 @@ import tty
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
+from hf_jobsx.fake import is_fake_enabled
 from hf_jobsx.metrics import MetricsFanIn, MonitorState, accrued_cost, to_sparkline
 from hf_jobsx.selectors import fmt_duration, job_name, stage_str
 
 if TYPE_CHECKING:
     from hf_jobsx.jobs_client import JobsClient
 
-LINE_CLEAR = "\x1b[2K"
 CLEAR_SCREEN = "\x1b[2J"
 HOME = "\x1b[H"  # cursor to top-left (row 1, col 1)
 ALT_SCREEN_ON = "\x1b[?1049h"
@@ -102,13 +87,14 @@ def _read_key(timeout: float = 0.0) -> str | None:
     rlist, _, _ = select.select([sys.stdin], [], [], timeout)
     if not rlist:
         return None
-    ch = sys.stdin.read(1)
+    ch = os.read(sys.stdin.fileno(), 1).decode(errors="replace")
     if ch == "\x1b":
         # Bare Esc (nothing following) = quit. Otherwise it's an escape sequence.
-        if not select.select([sys.stdin], [], [], 0)[0]:
-            return "esc"
-        rest = sys.stdin.read(2)
-        seq = ch + rest
+        seq = ch
+        for _ in range(2):
+            if not select.select([sys.stdin], [], [], 0.04)[0]:
+                return "esc" if seq == ch else "ignore"
+            seq += os.read(sys.stdin.fileno(), 1).decode(errors="replace")
         # All four arrows → nav. Unknown sequences (PgUp, Home, etc.) → ignored, not quit.
         return {"\x1b[A": "k", "\x1b[B": "j", "\x1b[C": "j", "\x1b[D": "k"}.get(seq, "ignore")
     if ch in ("\r", "\n"):
@@ -116,23 +102,11 @@ def _read_key(timeout: float = 0.0) -> str | None:
     return ch.lower()
 
 
-def _redraw(lines: list[str], rendered: int, *, width: int) -> int:
-    """Full-screen in-place redraw: clear screen, home cursor, print each line.
-
-    Robust against line-wrapping (the cause of the 'pushing up' bug): every line is
-    hard-fit to `width` display columns first, so no line can wrap to a 2nd row.
-    No cursor-up counting to get wrong — we always repaint from the top-left.
-    Returns the new row count (= len(lines)).
-    """
-    n = len(lines)
-    buf = [CLEAR_SCREEN, HOME]
-    for i, line in enumerate(lines):
-        buf.append(_fit(line, width))
-        if i < n - 1:
-            buf.append("\r\n")
-    sys.stdout.write("".join(buf))
+def _redraw(lines: list[str], *, width: int) -> None:
+    """Repaint from the top left, hard-fitting each row to avoid autowrap."""
+    body = "\r\n".join(_fit(line, width) + RESET for line in lines)
+    sys.stdout.write(CLEAR_SCREEN + HOME + body)
     sys.stdout.flush()
-    return n
 
 
 # ANSI colors (basic 8 — portable, no truecolor needed)
@@ -162,6 +136,13 @@ def _sparkline_color(latest: float | None, stage: str) -> str:
     return GREEN
 
 
+def _sparks(ring, stage):
+    for attr in ("cpu_pct", "gpu_pct", "net_bps"):
+        value = getattr(ring[-1], attr) if ring else None
+        color = GREEN if attr == "net_bps" else _sparkline_color(value, stage)
+        yield f"{color}{to_sparkline(ring, attr)}{RESET}"
+
+
 def _truncate(s: str, width: int) -> str:
     """Ellipsize a string to width (handles ANSI-stripped display width)."""
     if len(s) <= width:
@@ -181,14 +162,14 @@ def _cost_str(cost: float | None) -> str:
     if cost is None:
         return "—"
     if cost < 0.01:
-        return f"~${round(cost, 3):.3f}"  # ~$0.001 — round() avoids the int() truncation
+        return f"~${cost:.3f}"
     return f"~${cost:.2f}"
 
 
 def _clean_log_line(line: str) -> str:
     """Strip ANSI + collapse whitespace from a log line for inline display."""
-    line = _ANSI_RE.sub("", line)  # strip ANSI color codes (re already imported at module)
-    return " ".join(line.split())  # collapse whitespace/newlines
+    line = " ".join(_ANSI_RE.sub("", line).split())
+    return "".join(c for c in line if c.isprintable())
 
 
 def render_lines(
@@ -222,17 +203,8 @@ def render_lines(
     lines.append(title + " " * pad + status)
     lines.append(RULE * width)
 
-    # Column layout (responsive): @N cpu gpu net id name st run cost | log(rest)
-    # ~69 chars incl. separators before the optional cost + log columns
-    fixed_no_log = 4 + 9 + 9 + 9 + 10 + 16 + 2 + 6 + 4
-    fixed_with_cost = fixed_no_log + 7  # ~76
-    # Drop cost column under ~96 cols so the log line gets room; under ~80 drop logs too.
     show_cost = width >= 96
     show_log = width >= 82
-    log_width = max(0, width - (fixed_with_cost if show_cost else fixed_no_log)) if show_log else 0
-
-    # Column header (dim) — labels the sparklines so 'cpu gpu net' aren't ambiguous.
-    # Prefix: marker(1) + '@N'(3) + space(1) = 5 chars, matching each data row.
     header = f"     {DIM}{'cpu':^8} {'gpu':^8} {'net':^8}  {'id':<10} {'job':<16} st {'run':>5}"
     if show_cost:
         header += f" {'~cost':>6}"
@@ -243,40 +215,34 @@ def render_lines(
 
     for i, job in enumerate(jobs):
         jid = job.id[:8]
-        name = _truncate(job_name(job), 16)
+        name = job_name(job)
+        if (
+            len(name) > 16
+            and "/" in name
+            and (
+                getattr(job, "network", None)
+                or (getattr(job, "labels", None) or {}).get("jobsx_stack")
+            )
+        ):
+            group, alias = name.split("/", 1)
+            name = f"{_truncate(group, 7)}/{_truncate(alias, 8)}"
+        name = _truncate(name, 16)
         stage = stage_str(job)
         glyph = STAGE_GLYPH.get(stage, DIM + "·" + RESET)
         run = fmt_duration(job)
-        cost = _cost_str(accrued_cost(job, pricing))
-
         ring = rings.get(job.id, [])
-        # CPU
-        cpu_spark = to_sparkline_deque(ring, "cpu_pct")
-        cpu_latest = ring[-1].cpu_pct if ring else None
-        cpu = f"{_sparkline_color(cpu_latest, stage)}{cpu_spark}{RESET}"
-        # GPU
-        gpu_latest = ring[-1].gpu_pct if ring else None
-        gpu_spark = to_sparkline_deque(ring, "gpu_pct")
-        gpu_color = _sparkline_color(gpu_latest, stage)
-        gpu = f"{gpu_color}{gpu_spark}{RESET}" if ring else f"{DIM}{' ' * 8}{RESET}"
-        # NET
-        net_spark = to_sparkline_deque(ring, "net_bps")
-        net = f"{GREEN}{net_spark}{RESET}" if ring else f"{DIM}{' ' * 8}{RESET}"
-
+        cpu, gpu, net = _sparks(ring, stage)
         cost = _cost_str(accrued_cost(job, pricing))
-        cost_col = f" {cost:>6}  " if show_cost else " "
-        log = _clean_log_line(tails.get(job.id, "")) if log_width > 10 else ""
-        log = (
-            _truncate(log, log_width)
-            if log
-            else (DIM + "(no logs yet)" + RESET if log_width > 10 else "")
-        )
-
+        cost_col = f" {cost:>6}" if show_cost else ""
+        index = snap.get("indices", {}).get(job.id, i)
         marker = f"{BOLD}▶{RESET}" if i == selected else " "
         row = (
-            f"{marker}{DIM}@{i:<2}{RESET} {cpu} {gpu} {net}  {jid:<10} "
-            f"{name:<16} {glyph} {run:>5}{cost_col}{log}"
+            f"{marker}{DIM}@{index:<2}{RESET} {cpu} {gpu} {net}  {jid:<10} "
+            f"{name:<16} {glyph} {run:>5}{cost_col}"
         )
+        if show_log:
+            log = _clean_log_line(tails.get(job.id, "")) or "(no logs yet)"
+            row += "  " + _truncate(log, max(0, width - _visible_len(row) - 2))
         lines.append(row)
 
     if not jobs:
@@ -291,27 +257,15 @@ def render_lines(
     return lines
 
 
-def to_sparkline_deque(ring: list, attr: str, *, width: int = 8) -> str:
-    """Adapter: render a list (snapshot copy) as a sparkline."""
-    from collections import deque
-
-    return to_sparkline(deque(ring), attr, width=width)  # type: ignore[arg-type]
-
-
-# --------------------------------------------------------------------------- #
-# The run loop
-# --------------------------------------------------------------------------- #
-
-
 def _refresh_jobs_loop(
     client: JobsClient, state: MonitorState, stop: threading.Event, interval: float
 ) -> None:
     """Periodically refresh the jobs list + pricing."""
-    try:
-        state.set_pricing(client.hardware_pricing())
-    except Exception:
-        pass
     while not stop.wait(interval):
+        try:
+            state.set_pricing(client.hardware_pricing())
+        except Exception:
+            pass
         try:
             jobs = client.list_jobs()
             state.set_jobs(jobs)
@@ -325,7 +279,7 @@ def _poll_logs_loop(
     """Periodically fetch tail logs. RUNNING every interval; ERROR once (frozen logs)."""
     fetched_terminal: set[str] = set()
     while not stop.wait(interval):
-        snap_jobs = state.jobs
+        snap_jobs = state.job_list()
         active = [j for j in snap_jobs if stage_str(j) in {"RUNNING", "ERROR"}]
         for job in active:
             if stop.is_set():
@@ -356,19 +310,11 @@ def run_top(
     if not sys.stdout.isatty():
         print(f"{RED}jobsx: top requires a terminal (stdout is not a tty).{RESET}", file=sys.stderr)
         return
-    # SIGTERM (e.g. `kill <pid>`) must restore the terminal too. Convert to
-    # KeyboardInterrupt so the finally blocks (alt-screen off, cbreak off) run.
-    _prev_sigterm = signal.signal(signal.SIGTERM, lambda *_: raise_kbint())
     state = MonitorState()
     stop = threading.Event()
 
-    # Initial job fetch (so first frame isn't empty)
-    try:
-        jobs = client.list_jobs()
-        state.set_jobs(jobs)
-    except Exception as e:
-        print(f"{RED}jobsx: failed to list jobs: {e}{RESET}", file=sys.stderr)
-        return
+    jobs = client.list_jobs()
+    state.set_jobs(jobs)
     try:
         state.set_pricing(client.hardware_pricing())
     except Exception:
@@ -393,15 +339,14 @@ def run_top(
     )
     log_poller.start()
 
+    _prev_sigterm = signal.signal(signal.SIGTERM, lambda *_: raise_kbint())
     try:
         # Outer loop: each iteration is one monitor session. A drill returns here, so
         # the user navigates BACK to the monitor after viewing logs/ssh (back-nav).
         while True:
             drill = _monitor_session(
-                client=client,
                 state=state,
                 fanin=fanin,
-                stop=stop,
                 refresh=refresh,
                 limit=limit,
                 running_only=running_only,
@@ -425,10 +370,8 @@ def raise_kbint() -> None:
 
 def _monitor_session(
     *,
-    client: JobsClient,
     state: MonitorState,
     fanin: MetricsFanIn,
-    stop: threading.Event,
     refresh: float,
     limit: int,
     running_only: bool,
@@ -436,8 +379,6 @@ def _monitor_session(
     """One alt-screen monitor session. Returns ['logs'|'ssh', job_id] on drill, None on quit."""
     selected = 0
     pending_ssh = False
-    rendered = 0
-    interactive = False
 
     sys.stdout.write(f"{ALT_SCREEN_ON}\x1b[?25l")
     sys.stdout.flush()
@@ -447,7 +388,8 @@ def _monitor_session(
                 width = shutil.get_terminal_size().columns
                 snap = state.snapshot()
                 if running_only:
-                    snap = {**snap, "jobs": [j for j in snap["jobs"] if stage_str(j) == "RUNNING"]}
+                    snap["indices"] = {j.id: i for i, j in enumerate(snap["jobs"])}
+                    snap["jobs"] = [j for j in snap["jobs"] if stage_str(j) == "RUNNING"]
                 n_displayed = min(len(snap["jobs"]), limit)
                 # Clamp selected each frame: jobs vanish from the running-only view as they
                 # complete, so `selected` can point past the end → IndexError on Enter.
@@ -456,7 +398,7 @@ def _monitor_session(
                 lines = render_lines(
                     snap, limit=limit, width=width, selected=selected, pending_ssh=pending_ssh
                 )
-                rendered = _redraw(lines, rendered, width=width)
+                _redraw(lines, width=width)
 
                 if interactive:
                     key = _read_key(timeout=refresh)
@@ -474,8 +416,7 @@ def _monitor_session(
                 else:
                     time.sleep(refresh)
 
-                cur_running = {j.id for j in state.jobs if stage_str(j) == "RUNNING"}
-                _maybe_start_new_streams(fanin, client, state, cur_running)
+                fanin.start([j.id for j in snap["jobs"] if stage_str(j) == "RUNNING"])
     except KeyboardInterrupt:
         return None  # Ctrl-C quits the monitor
     finally:
@@ -493,34 +434,18 @@ def _drill_subprocess(action: str, job_id: str, *, client: JobsClient) -> None:
     """
     import subprocess
 
+    if is_fake_enabled():
+        return
     ns = getattr(client, "namespace", None)
     tok = getattr(client, "token", None)
     argv = ["jobs", action, job_id]
     if ns:
         argv += ["--namespace", ns]
-    if tok:
-        argv += ["--token", tok]
     if action == "logs":
         argv.append("-f")
     hf = shutil.which("hf")
     cmd = [hf] if hf else [sys.executable, "-m", "huggingface_hub.cli.hf"]
     try:
-        subprocess.run([*cmd, *argv])
+        subprocess.run([*cmd, *argv], env={**os.environ, "HF_TOKEN": tok} if tok else None)
     except KeyboardInterrupt:
         pass  # child got Ctrl-C; we resume the monitor, not quit
-
-
-_started: set[str] = set()
-_started_lock = threading.Lock()
-
-
-def _maybe_start_new_streams(fanin, client, state, cur_running: set[str]) -> None:
-    """Start metric streams for running jobs we aren't yet tracking (best-effort)."""
-    new = cur_running - _started
-    if not new:
-        return
-    with _started_lock:
-        to_start = [j for j in new if j not in _started]
-        _started.update(to_start)
-    if to_start:
-        fanin.start(to_start)

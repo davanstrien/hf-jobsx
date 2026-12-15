@@ -1,23 +1,4 @@
-"""Metrics pure core + the streaming substrate. (SPEC §3 metrics.py)
-
-This is where the old jobs-dashboard was architecturally WRONG: it refetched the
-entire log buffer every 2s with a timeout hack instead of streaming. Here we stream
-metrics properly — metrics ARE point-in-time samples, so streaming them into a ring
-buffer is the correct primitive.
-
-Metrics SSE schema (verified, one dict/sec, never ends):
-    {"cpu_usage_pct": 0, "cpu_millicores": 3500,
-     "memory_used_bytes": .., "memory_total_bytes": ..,
-     "rx_bps": 0, "tx_bps": 0,
-     "gpus": {"<id>": {"utilization": .., "memory_used_bytes": .., "memory_total_bytes": ..}},
-     "replica": ".."}
-
-Streaming pattern mirrored from hf jobs stats (jobs.py:500-535): N threads consuming
-N SSE streams, fanned into shared state. Concurrency honesty: metrics SSE never ends;
-a thread blocked in socket recv() on Ctrl-C may linger. We use DAEMON threads so the
-process exits safely. This is the honest version of what the old project's
-consume_with_timeout pretended to fully solve.
-"""
+"""Stream per-job SSE samples into bounded rings for the live monitor."""
 
 from __future__ import annotations
 
@@ -27,7 +8,7 @@ from collections import deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from huggingface_hub import JobHardware
+from hf_jobsx.selectors import flavor_str, index_jobs, running_secs
 
 if TYPE_CHECKING:
     from huggingface_hub import JobHardwareInfo, JobInfo
@@ -83,20 +64,13 @@ def accrued_cost(job: JobInfo, pricing: dict[str, JobHardwareInfo]) -> float | N
 
     This is NOT billing (that lives in Hub settings). Label the column '~$'.
     """
-    flavor = job.flavor
-    if flavor is None:
-        return None
-    name = flavor.value if isinstance(flavor, JobHardware) else str(flavor)
-    hw = pricing.get(name)
-    if not hw:
-        return None
-    secs = job.durations.running_secs if job.durations else None
-    if not secs:
-        return None
-    return secs / 60.0 * hw.unit_cost_usd
+    hw = pricing.get(flavor_str(job))
+    rate = getattr(hw, "unit_cost_usd", None)
+    secs = running_secs(job)
+    return None if rate is None or secs is None else secs * rate / 60
 
 
-def to_sparkline(ring: deque[Sample], attr: str, *, width: int = 8) -> str:
+def to_sparkline(ring: deque[Sample] | list[Sample], attr: str, *, width: int = 8) -> str:
     """Render a ring-buffer attribute as a block sparkline (▁▂▃▅▇▇▇), left-padded.
 
     Older samples on the left, newest on the right. Scaled to the buffer's own max.
@@ -143,12 +117,16 @@ class MonitorState:
         # Coerce BEFORE the lock: a lazy iterable stored as shared state gets iterated
         # from several threads (renderer, log-poller) → "generator already executing";
         # and HfApi.list_jobs paginates lazily, so iterating can do network I/O.
-        jobs = list(jobs)
+        jobs = list(index_jobs(list(jobs)).values())
         with self._lock:
             self.jobs = jobs
             for j in jobs:
                 self.rings.setdefault(j.id, deque(maxlen=_RING_MAXLEN))
                 self.tail_logs.setdefault(j.id, "")
+
+    def job_list(self):
+        with self._lock:
+            return list(self.jobs)
 
     def push_sample(self, job_id: str, s: Sample) -> None:
         with self._lock:
@@ -185,15 +163,19 @@ class MetricsFanIn:
         self._client = client
         self._state = state
         self._stop = threading.Event()
-        self._threads: list[threading.Thread] = []
+        self._started: set[str] = set()
+        self._lock = threading.Lock()
 
     def start(self, job_ids: list[str]) -> None:
         for jid in job_ids:
+            with self._lock:
+                if self._stop.is_set() or jid in self._started:
+                    continue
+                self._started.add(jid)
             t = threading.Thread(
                 target=self._consume, args=(jid,), daemon=True, name=f"metrics-{jid[:8]}"
             )
             t.start()
-            self._threads.append(t)
 
     def _consume(self, job_id: str) -> None:
         try:
@@ -202,7 +184,10 @@ class MetricsFanIn:
                     break
                 self._state.push_sample(job_id, parse_sample(raw))
         except Exception:
-            pass  # stream ended (terminal) or error — thread exits quietly
+            pass  # A transient failure can be retried on the next refresh.
+        finally:
+            with self._lock:
+                self._started.discard(job_id)
 
     def stop(self) -> None:
         self._stop.set()

@@ -1,7 +1,7 @@
 ---
 title: "hf jobsx — CLI extension spec"
 project: hf-jobsx
-status: 🟡 planning
+status: archived
 priority: high
 type: tool
 impact: 8
@@ -10,7 +10,9 @@ next_action: "Read this spec, then scaffold the package and implement Phase 1 (s
 created: 2026-06-24
 ---
 
-# `hf jobsx` — CLI extension (POC spec)
+# `hf jobsx` — archived v1 prototype
+
+For the v2 stack format and current CLI, see the [README](README.md).
 
 > **What:** A community `hf` CLI extension (`hf jobsx`) that adds ergonomic, agent-friendly layers on top of the native `hf jobs` surface — an interactive jump-picker, positional/predicate **selectors** (`@N`, `@latest`, `@status=…`), and a dense, Tufte-style live monitor (`top`) with per-resource sparklines and inline tail-log context.
 >
@@ -30,9 +32,18 @@ Everything below is verified against the actual `huggingface_hub` source at `/Us
 
 ```python
 from huggingface_hub import (
-    HfApi, JobInfo, JobStatus, JobStage, JobHardware, JobHardwareInfo,
-    list_jobs, inspect_job, fetch_job_logs, fetch_job_metrics,
-    list_jobs_hardware, wait_for_job,
+    HfApi,
+    JobInfo,
+    JobStatus,
+    JobStage,
+    JobHardware,
+    JobHardwareInfo,
+    list_jobs,
+    inspect_job,
+    fetch_job_logs,
+    fetch_job_metrics,
+    list_jobs_hardware,
+    wait_for_job,
 )
 ```
 
@@ -203,8 +214,10 @@ Public API:
 def resolve_selectors(specs: list[str], jobs: list[JobInfo], *, namespace: str) -> list[JobInfo]:
     """Resolve a list of selector tokens to job ids. Raises SelectorError on ambiguity."""
 
+
 def index_jobs(jobs: list[JobInfo]) -> dict[int, JobInfo]:
     """Sort by created_at desc, assign @N (0-indexed)."""
+
 
 class SelectorError(Exception): ...
 ```
@@ -221,11 +234,13 @@ class SelectorError(Exception): ...
 class JobsClient:
     def __init__(self, token=None, namespace=None): ...
     @property
-    def namespace(self) -> str: ...   # LAZY whoami, cache result. Never at import.
+    def namespace(self) -> str: ...  # LAZY whoami, cache result. Never at import.
     def list_jobs(self) -> list[JobInfo]: ...
-    def get_job(self, job_id: str) -> JobInfo: ...        # inspect_job
-    def fetch_logs(self, job_id, *, follow, tail=None): Iterable[str]: ...
-    def fetch_metrics(self, job_id) -> Iterable[dict]: ... # stream, never ends
+    def get_job(self, job_id: str) -> JobInfo: ...  # inspect_job
+    def fetch_logs(self, job_id, *, follow, tail=None):
+        Iterable[str]: ...
+
+    def fetch_metrics(self, job_id) -> Iterable[dict]: ...  # stream, never ends
     def hardware_pricing(self) -> dict[str, JobHardwareInfo]: ...  # list_jobs_hardware, cached
 ```
 
@@ -258,8 +273,9 @@ Streaming substrate (the architectural correction — this is where the old proj
 class MetricsFanIn:
     """One daemon thread per job, each consuming fetch_metrics() SSE.
     Pushes (job_id, Sample) onto a thread-safe queue. Main thread drains on frame clock."""
+
     def start(self, job_ids: list[str]): ...
-    def stop(self): ...   # signal + join; metrics SSE never ends so threads must be killed
+    def stop(self): ...  # signal + join; metrics SSE never ends so threads must be killed
     def samples(self) -> Iterator[tuple[str, Sample]]: ...
 ```
 
@@ -326,9 +342,13 @@ The native CLI uses **typer**. For consistency and discoverability, use **typer*
 
 ```python
 import typer
+
 app = typer.Typer(help="hf jobsx — ergonomic HF Jobs CLI extension")
+
+
 # app.command()(top), app.command()(pick), etc.
-def main(): app()
+def main():
+    app()
 ```
 
 Console-script entry point **must be named `hf-jobsx`** (extension convention — `hf jobsx` dispatches to the installed `hf-jobsx` binary). `pyproject.toml`:

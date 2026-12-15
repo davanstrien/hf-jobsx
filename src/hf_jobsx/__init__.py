@@ -1,7 +1,3 @@
-"""hf-jobsx — ergonomic HF Jobs CLI extension.
+"""Network stacks, selectors and monitoring for HF Jobs."""
 
-Selector layer (@N, @status=…, @label=…) wrapping native hf jobs, plus `top` (dense
-live monitor with sparklines + clickthrough) and `pick` (interactive jump, TODO).
-"""
-
-__version__ = "0.1.0"
+__version__ = "0.2.0"

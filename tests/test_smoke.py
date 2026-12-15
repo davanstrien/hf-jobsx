@@ -1,201 +1,206 @@
-"""Smoke tests for packaging/dispatch. Real behavior tests live in test_selectors/test_metrics."""
+"""Offline checks through Typer and the installed console entry point."""
 
 import os
 import subprocess
-import sys
 from pathlib import Path
+from types import SimpleNamespace
 
-# Guard the whole suite: a hung streaming command must fail fast, not lock pytest.
-_SUBPROCESS_TIMEOUT = 15
+import pytest
+from huggingface_hub import JobInfo
+from typer.testing import CliRunner
 
-_EXAMPLES = Path(__file__).resolve().parent.parent / "examples"
+from hf_jobsx import __version__, cli
+from hf_jobsx.fake import fake_client
+from hf_jobsx.selectors import resolve_selectors
+
+EXAMPLE = Path(__file__).parents[1] / "examples" / "het-vllm-stack.toml"
+runner = CliRunner()
 
 
-def _run(
-    *args: str,
-    timeout: float = _SUBPROCESS_TIMEOUT,
-    env: dict[str, str] | None = None,
-) -> subprocess.CompletedProcess:
-    # Typer force-enables terminal styling when GITHUB_ACTIONS is set, and NO_COLOR
-    # only strips colors — bold/dim codes still land inside the strings assertions
-    # grep for. Scrub the CI-detection vars so subprocess output is plain everywhere.
-    merged_env = {**(env if env is not None else os.environ), "NO_COLOR": "1", "COLUMNS": "120"}
-    for var in ("GITHUB_ACTIONS", "FORCE_COLOR", "CI"):
-        merged_env.pop(var, None)
-    return subprocess.run(
-        [sys.executable, "-m", "hf_jobsx", *args],
+@pytest.fixture(autouse=True)
+def offline(monkeypatch):
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.delenv("HF_JOBSX_FAKE", raising=False)
+
+
+def test_entry_point():
+    assert __version__ == "0.2.0"
+    result = subprocess.run(
+        ["hf-jobsx", "--help"],
+        timeout=10,
         capture_output=True,
         text=True,
-        timeout=timeout,
-        env=merged_env,
+        env={**os.environ, "COLUMNS": "120"},
     )
-
-
-def test_package_imports():
-    import hf_jobsx
-
-    assert hf_jobsx.__version__ == "0.1.0"
-
-
-def test_help_lists_subcommands():
-    """`hf-jobsx --help` exits 0 and lists all commands."""
-    result = _run("--help")
     assert result.returncode == 0, result.stderr
-    for cmd in ["resolve", "logs", "ssh", "cancel", "inspect", "pick", "top", "run"]:
-        assert cmd in result.stdout, f"missing {cmd} in --help"
+    for cmd in "plan up down resolve logs ssh cancel inspect wait rerun top".split():
+        assert cmd in result.stdout
+    assert "pick" not in result.stdout
+    for cmd in ["pick", "run"]:
+        assert runner.invoke(cli.app, [cmd, "--help"]).exit_code != 0
 
 
-def test_run_dry_run_on_bundled_cheap_example():
-    """The shipped cpu-basic example resolves its header and forwards script args.
-
-    Doubles as a drift guard: if examples/hello-jobs.py's header changes, this fails.
-    """
-    example = _EXAMPLES / "hello-jobs.py"
-    result = _run("run", "--dry-run", str(example), "--name", "Daniel")
-    assert result.returncode == 0, result.stderr
-    cmd = result.stdout.strip()
-    assert cmd.startswith("hf jobs uv run")
-    assert "--flavor cpu-basic" in cmd
-    # env values are emitted dotenv-double-quoted (native re-parses them; unquoted `#`
-    # would start a comment); shlex then quotes the whole token. Assert on the payload.
-    assert 'GREETING="hello from a [tool.hf-jobs] runtime header"' in cmd
-    # the script + its own args are passed through verbatim
-    assert str(example) in cmd
-    assert "--name Daniel" in cmd
-    assert "resolved runtime" in result.stderr
+@pytest.mark.parametrize("args", [["plan"], ["up", "--dry-run"]])
+def test_offline_plan(args, monkeypatch):
+    monkeypatch.setenv("HF_JOBSX_FAKE", "1")
+    result = runner.invoke(cli.app, [*args, str(EXAMPLE)])
+    assert result.exit_code == 0, result.output
+    assert "1. verifier (service) a10g-large" in result.output
+    assert "skipped low: l4x1 | fallbacks: l4x1" in result.output
+    assert "2. generator (service) h200" in result.output
+    assert "3. feeder (task) cpu-basic" in result.output
+    assert "Peak" in result.output and "/hr" in result.output
+    plan = cli.stack.load_stack(EXAMPLE)
+    compile(plan.jobs["feeder"].kwargs["command"][-1], "feeder", "exec")
 
 
-def test_run_dry_run_on_bundled_image_mode_example():
-    """The shipped image-mode example resolves the full launch triple uv can't see."""
-    example = _EXAMPLES / "image-mode-vllm.py"
-    result = _run("run", "--dry-run", str(example), "in_ds", "out_ds", "--max-samples", "10")
-    assert result.returncode == 0, result.stderr
-    cmd = result.stdout.strip()
-    assert "--image vllm/vllm-openai:unlimited-ocr" in cmd
-    assert "--python /usr/bin/python3" in cmd
-    assert 'PYTHONPATH="/usr/local/lib/python3.12/dist-packages"' in cmd
-    assert "--secrets HF_TOKEN" in cmd
-    assert "in_ds out_ds --max-samples 10" in cmd
+def test_plan_and_dry_run_only_query_hardware(monkeypatch):
+    class HardwareOnly:
+        calls = 0
+
+        def list_jobs_hardware(self):
+            self.calls += 1
+            return fake_client().list_jobs_hardware()
+
+    api = HardwareOnly()
+    monkeypatch.setattr(cli, "HfApi", lambda: api)
+    for args in [["plan"], ["up", "--dry-run", "--detach"]]:
+        assert runner.invoke(cli.app, [*args, str(EXAMPLE)]).exit_code == 0
+    assert api.calls == 2
 
 
-def test_run_dry_run_override_wins():
-    """An explicit flag beats the header value (image-mode example declares l4x1)."""
-    example = _EXAMPLES / "image-mode-vllm.py"
-    result = _run("run", "--flavor", "a100-large", "--dry-run", str(example))
-    assert result.returncode == 0, result.stderr
-    assert "--flavor a100-large" in result.stdout
-    assert "l4x1" not in result.stdout
+def test_cli_up_overrides(monkeypatch):
+    monkeypatch.setattr(cli, "HfApi", fake_client)
+    calls = []
+    monkeypatch.setattr(
+        cli.stack, "up", lambda api, cfg, ordered, detach: calls.append((cfg, detach))
+    )
+    result = runner.invoke(
+        cli.app,
+        ["up", str(EXAMPLE), "--detach", "--ready-timeout", "20m", "--scheduling-timeout", "2m"],
+    )
+    assert result.exit_code == 0, result.output
+    ((cfg, detach),) = calls
+    assert detach
+    assert all(m.ready_timeout == 1200 and m.scheduling_timeout == "2m" for m in cfg.jobs.values())
 
 
-def test_run_dry_run_timeout_is_a_per_run_flag():
-    """timeout isn't a header key, but --timeout still passes through to native (per-run)."""
-    example = _EXAMPLES / "hello-jobs.py"
-    result = _run("run", "--timeout", "90m", "--dry-run", str(example))
-    assert result.returncode == 0, result.stderr
-    assert "--timeout 90m" in result.stdout
+def test_resolve(monkeypatch):
+    monkeypatch.setenv("HF_JOBSX_FAKE", "1")
+    result = runner.invoke(cli.app, ["resolve", "@group=demo"])
+    assert result.exit_code == 0
+    assert "demo/finetune" in result.output and "SCHEDULING" not in result.output
+    bad = runner.invoke(cli.app, ["resolve", "@status=pending"])
+    assert bad.exit_code == 1 and "unknown status" in bad.output
 
 
-def test_run_known_flag_after_script_goes_to_script():
-    """Docker-style boundary: a jobsx-known flag AFTER the script belongs to the script.
-
-    `-d` after the script must ride in the script's argv — the job must NOT detach.
-    (Previously ignore_unknown_options + interspersed parsing hijacked it as --detach.)
-    """
-    example = _EXAMPLES / "hello-jobs.py"
-    result = _run("run", "--dry-run", str(example), "-d")
-    assert result.returncode == 0, result.stderr
-    cmd = result.stdout.strip()
-    assert "--detach" not in cmd
-    # `-d` appears after the script path, i.e. in the script's argv
-    assert cmd.index("-d", cmd.index(str(example))) > cmd.index(str(example))
-
-
-def test_run_jobsx_flag_after_script_passes_verbatim():
-    """`--image foo` after the script goes to the script; the header flavor still applies."""
-    example = _EXAMPLES / "hello-jobs.py"
-    result = _run("run", "--dry-run", str(example), "--image", "foo")
-    assert result.returncode == 0, result.stderr
-    cmd = result.stdout.strip()
-    assert "--flavor cpu-basic" in cmd  # header still applied
-    assert "--image foo" in cmd
-    assert cmd.index("--image foo") > cmd.index(str(example))  # in script args, not launch flags
+@pytest.mark.parametrize(
+    "args,extra",
+    [
+        (["logs", "-f", "--tail", "10"], ["-f", "--tail", "10"]),
+        (["ssh"], []),
+        (["cancel", "--yes"], []),
+        (["inspect"], []),
+        (["wait", "--timeout", "3m"], ["--timeout", "3m"]),
+        (["rerun", "-d"], ["--detach"]),
+    ],
+)
+def test_delegate(monkeypatch, args, extra):
+    calls = []
+    monkeypatch.setattr(cli, "get_client", fake_client)
+    monkeypatch.setattr(os, "execvp", lambda name, argv: calls.append((name, argv)))
+    result = runner.invoke(cli.app, [*args, "@latest", "--namespace", "org"])
+    assert result.exit_code == 0, result.output
+    assert calls == [("hf", ["hf", "jobs", args[0], "c3d4e5f6a1b2", "--namespace", "org", *extra])]
 
 
-def test_run_unknown_flag_before_script_is_loud():
-    """An unknown flag BEFORE the script is a usage error — never silently bound as
-    the script path (which used to skip the real script's header without a peep)."""
-    example = _EXAMPLES / "hello-jobs.py"
-    result = _run("run", "--with", "numpy", str(example))
-    assert result.returncode != 0
-    assert "--with" in result.stderr
-    assert "no [tool.hf-jobs] block" not in result.stderr
-    assert "no [tool.hf-jobs] block" not in result.stdout
+def test_ambiguous_cancel_does_not_exec(monkeypatch):
+    monkeypatch.setattr(cli, "get_client", fake_client)
+    monkeypatch.setattr(os, "execvp", lambda *args: pytest.fail("unexpected exec"))
+    result = runner.invoke(cli.app, ["cancel", "--yes", "@group=demo"])
+    assert result.exit_code == 1 and "matched 3" in result.output
 
 
-def test_run_bare_env_resolves_from_environment():
-    """`-e KEY` (no value) copies the value from the caller's environment, like native."""
-    example = _EXAMPLES / "hello-jobs.py"
-    env = {**os.environ, "JOBSX_SMOKE_VAR": "hunter2"}
-    result = _run("run", "-e", "JOBSX_SMOKE_VAR", "--dry-run", str(example), env=env)
-    assert result.returncode == 0, result.stderr
-    assert 'JOBSX_SMOKE_VAR="hunter2"' in result.stdout
+def roster():
+    def job(jid, stage, group=None, label=None):
+        return JobInfo(
+            id=jid,
+            owner=dict(id="u", type="user", name="org"),
+            status={"stage": stage},
+            network={"group": group} if group else None,
+            labels={"jobsx_stack": label} if label else None,
+        )
+
+    return [
+        job("one", "RUNNING", "demo"),
+        job("two", "SCHEDULING", label="demo"),
+        job("three", "COMPLETED", "demo"),
+        job("four", "ERROR", label="demo"),
+        job("five", "RUNNING", "other"),
+        job("six", "RUNNING", "other", "demo"),
+    ]
 
 
-def test_run_bare_env_unset_warns_and_skips():
-    """`-e KEY` with KEY unset warns on stderr and skips the flag — exit 0, no death."""
-    example = _EXAMPLES / "hello-jobs.py"
-    env = {k: v for k, v in os.environ.items() if k != "JOBSX_SMOKE_UNSET_VAR"}
-    result = _run("run", "-e", "JOBSX_SMOKE_UNSET_VAR", "--dry-run", str(example), env=env)
-    assert result.returncode == 0, result.stderr
-    assert "JOBSX_SMOKE_UNSET_VAR" not in result.stdout
-    assert "not set in your environment" in result.stderr
+def test_group_matches_network_or_label():
+    jobs = resolve_selectors(["@group=demo"], roster(), namespace="org")
+    assert [j.id for j in jobs] == ["one", "two", "three", "four", "six"]
 
 
-def test_run_dry_run_no_header_passes_through(tmp_path):
-    """A script with no [tool.hf-jobs] block still launches — just no injected flags."""
-    script = tmp_path / "plain.py"
-    script.write_text("# /// script\n# dependencies = []\n# ///\nprint('hi')\n")
-    result = _run("run", "--dry-run", str(script))
-    assert result.returncode == 0, result.stderr
-    assert result.stdout.strip().startswith("hf jobs uv run")
-    assert "no [tool.hf-jobs] block" in result.stderr
+@pytest.mark.parametrize(
+    "args,answer,cancel", [([], "n\n", False), ([], "y\n", True), (["--yes"], "", True)]
+)
+def test_down(monkeypatch, args, answer, cancel):
+    class API:
+        calls = []
+
+        def list_jobs(self, namespace):
+            assert namespace == "org"
+            return iter(roster())
+
+        def cancel_job(self, job_id, namespace):
+            self.calls.append((namespace, job_id))
+
+    api = API()
+    monkeypatch.setattr(cli, "HfApi", lambda: api)
+    result = runner.invoke(cli.app, ["down", "demo", "-n", "org", *args], input=answer)
+    assert result.exit_code == 0, result.output
+    assert api.calls == ([("org", jid) for jid in ["one", "two", "six"]] if cancel else [])
 
 
-def test_run_bad_header_env_exits_clean(tmp_path):
-    """A wrong-typed header value dies with a one-line `jobsx:` error — never a traceback."""
-    script = tmp_path / "bad.py"
-    script.write_text('# /// script\n# [tool.hf-jobs]\n# env = "PYTHONPATH=/x"\n# ///\n')
-    result = _run("run", "--dry-run", str(script))
-    assert result.returncode != 0
-    assert "jobsx:" in result.stderr
-    assert "`env` must be a table" in result.stderr
-    assert "Traceback" not in result.stderr and "Traceback" not in result.stdout
+def test_down_filters_on_server_and_checks_group():
+    calls = []
+
+    class API:
+        def list_jobs(self, *, namespace, status):
+            calls.append((namespace, status))
+            return iter(roster())
+
+    jobs = cli.stack.group_jobs(API(), "demo", "org")
+    assert calls == [("org", ["RUNNING", "SCHEDULING"])]
+    assert [job.id for job in jobs] == ["one", "two", "six"]
 
 
-def test_run_non_table_tool_exits_clean(tmp_path):
-    """A scalar `tool` key gets the real error, not the generic 'could not read script'."""
-    script = tmp_path / "scalar-tool.py"
-    script.write_text('# /// script\n# tool = "x"\n# ///\n')
-    result = _run("run", "--dry-run", str(script))
-    assert result.returncode != 0
-    assert "must be a table" in result.stderr
-    assert "could not read script" not in result.stderr
-    assert "Traceback" not in result.stderr
+def test_top_initial_listing_failure_is_nonzero(monkeypatch):
+    from hf_jobsx import render
+
+    class Broken:
+        def list_jobs(self):
+            raise RuntimeError("401 unauthorized")
+
+    monkeypatch.setattr(cli, "get_client", lambda **kwargs: Broken())
+    monkeypatch.setattr(render, "sys", SimpleNamespace(stdout=SimpleNamespace(isatty=lambda: True)))
+    result = runner.invoke(cli.app, ["top"])
+    assert result.exit_code == 1
+    assert "jobsx: 401 unauthorized" in result.output
 
 
-def test_pick_is_honest_stub():
-    """`pick` (Phase 2, not yet implemented) exits non-zero with a clear message."""
-    result = _run("pick")
-    assert result.returncode != 0
-    assert "not implemented" in result.stderr.lower()
-
-
-def test_bad_selector_exits_clean():
-    """A garbage selector exits non-zero with a message — no traceback, no hang.
-
-    Runs in fake mode: deterministic offline/logged-out (CI has no HF token, and
-    without fake mode this would hit the real jobs API when a token IS present).
-    """
-    result = _run("resolve", "@status=pending", env={**os.environ, "HF_JOBSX_FAKE": "1"})
-    assert result.returncode != 0
-    assert "unknown status" in result.stderr.lower()
+def test_cpu_gpu_example_offline(monkeypatch):
+    path = EXAMPLE.with_name("cpu-gpu-stack.toml")
+    monkeypatch.setenv("HF_JOBSX_FAKE", "1")
+    result = runner.invoke(cli.app, ["plan", str(path)])
+    assert result.exit_code == 0, result.output
+    assert "1. model (service)" in result.output and "2. client (task) cpu-basic" in result.output
+    cfg = cli.stack.load_stack(path)
+    assert cfg.jobs["client"].depends_on == ["model"]
+    assert cfg.jobs["model"].ready_log is not None
+    compile(cfg.jobs["client"].kwargs["command"][-1], "client", "exec")
